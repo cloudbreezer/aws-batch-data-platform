@@ -156,10 +156,13 @@ Implement one idempotent pipeline with explicit extraction, S3 write, Glue catal
 
 #### Step 4.1: Extract Tasks (TaskFlow API)
 - **Pattern**: `@task(retries=3, retry_delay=timedelta(minutes=2))`
+- **Current source**: USGS FDSN Event API, GeoJSON format, with a 48-hour `updatedafter` overlap; offset pagination starts at 1.
+- **Batch outputs**: write raw pages under a run-specific key and validated Parquet under `ingestion_date=YYYY-MM-DD/` with a run-specific filename. Retries reuse their run's objects; distinct runs remain append-only.
+- The overlap intentionally re-ingests updated events; the planned dbt/Athena current-state model must keep the newest `updated_at` per `event_id`.
 - **Logic**:
   1. Call `ApiHook` for each endpoint
   2. Handle pagination (cursor, offset, page tokens)
-  3. Write raw JSON and curated, partitioned Parquet to S3
+  3. Write raw JSON pages and curated, partitioned Parquet to S3
   4. Return S3 object keys and basic counts/metadata (not the dataset itself)
   5. Emit `Dataset` event for raw data arrival
 
