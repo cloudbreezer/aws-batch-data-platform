@@ -13,15 +13,21 @@ pipeline:
 source:
   type: "http"
   connection_id: "source_api"
-  endpoint: "{{ var.value.source_api_endpoint }}"
+  endpoint: "/fdsnws/event/1/query"
   method: "GET"
-  params: {}
+  params:
+    format: "geojson"
+    starttime: "1900-01-01"
+    orderby: "time"
   headers: {}
+  timeout_seconds: 30
+  updatedafter_lookback_hours: 48
   pagination:
     type: "offset"  # or "cursor", "page_token"
     limit_param: "limit"
     offset_param: "offset"
-    default_limit: 100
+    start_offset: 1
+    default_limit: 1000
     max_pages: 10
 
 data_model:
@@ -74,7 +80,7 @@ destination:
     curated_prefix: "curated/{{ pipeline.name }}/"
     file_format: "parquet"
     compression: "snappy"
-    partition_by: ["year", "month", "day"]
+    partition_by: ["ingestion_date"]
   
   glue:
     database: "{{ var.value.glue_database_staging }}"

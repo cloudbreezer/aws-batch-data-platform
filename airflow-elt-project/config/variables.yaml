@@ -8,9 +8,9 @@ variables:
   aws_profile: "default"
 
   # S3 Buckets (created by Terraform)
-  s3_raw_bucket: "aws-batch-data-platform-staging-raw"
-  s3_curated_bucket: "aws-batch-data-platform-staging-curated"
-  s3_athena_results_bucket: "aws-batch-data-platform-staging-athena-results"
+  s3_raw_bucket: "cloudbreezer-batch-staging"
+  s3_curated_bucket: "cloudbreezer-batch-staging"
+  s3_athena_results_bucket: "cloudbreezer-batch-staging"
 
   # Glue Databases
   glue_database_staging: "elt_staging"
@@ -19,11 +19,6 @@ variables:
   # Athena Workgroups
   athena_workgroup_staging: "elt-staging"
   athena_workgroup_production: "elt-production"
-
-  # Source API
-  source_api_base_url: "https://api.example.com"
-  source_api_endpoint: "/data"
-  # source_api_key: ""  # Set via Airflow UI or .env if needed
 
   # Pipeline Settings
   pipeline_schedule: "@daily"
