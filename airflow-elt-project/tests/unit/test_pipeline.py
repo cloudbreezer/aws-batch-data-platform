@@ -42,54 +42,103 @@ class TestPipelineConfig:
 
 
 class TestExtractLogic:
-    """Tests for extraction logic (mocked)."""
+    """Tests for the extraction task."""
 
-    @patch("airflow.providers.http.hooks.http.HttpHook")
-    def test_pagination_offset(self, mock_http_hook_class):
-        """Test offset-based pagination logic."""
-        # Mock responses for 3 pages
-        mock_response_1 = Mock()
-        mock_response_1.json.return_value = {"data": [{"id": "1"}], "has_more": True}
-        mock_response_1.status_code = 200
+    def test_extract_data_parses_geojson_and_lands_raw_pages(self, usgs_earthquake_pipeline_config):
+        """Parse USGS pages and preserve their original payloads in S3."""
+        import json
+        from pathlib import Path
 
-        mock_response_2 = Mock()
-        mock_response_2.json.return_value = {"data": [{"id": "2"}], "has_more": True}
-        mock_response_2.status_code = 200
+        from dags.elt_pipeline import dag
 
-        mock_response_3 = Mock()
-        mock_response_3.json.return_value = {"data": [{"id": "3"}], "has_more": False}
-        mock_response_3.status_code = 200
+        fixture_path = Path(__file__).parents[1] / "fixtures" / "usgs_earthquake_response.json"
+        raw_response = fixture_path.read_text(encoding="utf-8")
+        first_response_data = json.loads(raw_response)
+        empty_response_data = {
+            "type": "FeatureCollection",
+            "features": [],
+        }
 
-        mock_hook_instance = Mock()
-        mock_hook_instance.run.side_effect = [mock_response_1, mock_response_2, mock_response_3]
-        mock_http_hook_class.return_value = mock_hook_instance
+        first_response = Mock(status_code=200, text=raw_response)
+        first_response.json.return_value = first_response_data
+        empty_response_text = json.dumps(empty_response_data)
+        empty_response = Mock(status_code=200, text=empty_response_text)
+        empty_response.json.return_value = empty_response_data
 
-        # Simulate the pagination loop logic from the DAG
-        from airflow.providers.http.hooks.http import HttpHook
+        http_hook = Mock()
+        http_hook.run.side_effect = [first_response, empty_response]
+        s3_hook = Mock()
+        variable = Mock()
+        variable.get.return_value = "test-raw-bucket"
+        config = usgs_earthquake_pipeline_config
+        config["source"]["pagination"]["default_limit"] = 1
 
-        hook = HttpHook(method="GET", http_conn_id="test")
-        all_records = []
-        page = 0
-        max_pages = 3
-        default_limit = 1
+        extract_data = dag.get_task("extract_data").python_callable
+        with patch.dict(
+            extract_data.__globals__,
+            {
+                "HttpHook": Mock(return_value=http_hook),
+                "S3Hook": Mock(return_value=s3_hook),
+                "Variable": variable,
+                "load_pipeline_config": Mock(return_value=config),
+            },
+        ):
+            result = extract_data(ds="2026-12-04")
 
-        while page < max_pages:
-            params = {"limit": default_limit, "offset": page * default_limit}
-            response = hook.run(endpoint="/test", data=params)
-            records = response.json().get("data", [])
+        assert result["record_count"] == 1
+        assert result["raw_s3_keys"] == [
+            "s3://test-raw-bucket/raw/usgs_earthquake_pipeline/2026-12-04/"
+            "response_page_00000.json",
+            "s3://test-raw-bucket/raw/usgs_earthquake_pipeline/2026-12-04/"
+            "response_page_00001.json",
+        ]
+        assert [call.kwargs["data"] for call in http_hook.run.call_args_list] == [
+            {"limit": 1, "offset": 0},
+            {"limit": 1, "offset": 1},
+        ]
+        assert [call.kwargs["bytes_data"] for call in s3_hook.load_bytes.call_args_list] == [
+            raw_response.encode("utf-8"),
+            empty_response_text.encode("utf-8"),
+        ]
 
-            if not records:
-                break
+    def test_extract_data_fails_if_max_pages_could_truncate_results(
+        self, usgs_earthquake_pipeline_config
+    ):
+        """Do not report success when the final allowed page is full."""
+        import json
+        from pathlib import Path
 
-            all_records.extend(records)
-            page += 1
+        from airflow.exceptions import AirflowException
 
-            if len(records) < default_limit:
-                break
+        from dags.elt_pipeline import dag
 
-        # Verify the mock was called correctly
-        assert mock_hook_instance.run.call_count == 3
-        assert len(all_records) == 3
+        fixture_path = Path(__file__).parents[1] / "fixtures" / "usgs_earthquake_response.json"
+        raw_response = fixture_path.read_text(encoding="utf-8")
+        response = Mock(status_code=200, text=raw_response)
+        response.json.return_value = json.loads(raw_response)
+        http_hook = Mock()
+        http_hook.run.return_value = response
+        s3_hook = Mock()
+        variable = Mock()
+        variable.get.return_value = "test-raw-bucket"
+        config = usgs_earthquake_pipeline_config
+        config["source"]["pagination"]["default_limit"] = 1
+        config["source"]["pagination"]["max_pages"] = 1
+
+        extract_data = dag.get_task("extract_data").python_callable
+        with patch.dict(
+            extract_data.__globals__,
+            {
+                "HttpHook": Mock(return_value=http_hook),
+                "S3Hook": Mock(return_value=s3_hook),
+                "Variable": variable,
+                "load_pipeline_config": Mock(return_value=config),
+            },
+        ):
+            with pytest.raises(AirflowException, match="results may be incomplete"):
+                extract_data(ds="2026-12-04")
+
+        s3_hook.load_bytes.assert_called_once()
 
 
 class TestTransformLogic:
