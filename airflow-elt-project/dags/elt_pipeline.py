@@ -3,18 +3,50 @@ ELT Pipeline DAG
 Extracts data from a public API, loads to S3/Glue, transforms with dbt/Athena.
 """
 
-from datetime import datetime, timedelta
+import json
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from typing import TypedDict
+from urllib.parse import quote, urlparse
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import yaml
 from airflow import DAG
 from airflow.decorators import task
 from airflow.exceptions import AirflowException
 from airflow.models import Variable
+from airflow.providers.amazon.aws.hooks.base_aws import AwsBaseHook
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.http.hooks.http import HttpHook
 from botocore.exceptions import ClientError
 
-from airflow_elt_project.usgs_earthquake import parse_earthquake_response
+from airflow_elt_project.usgs_earthquake import EarthquakeEvent, parse_earthquake_response
+
+
+class ExtractMetadata(TypedDict):
+    """Metadata passed from extraction to curated storage."""
+
+    record_count: int
+    raw_s3_keys: list[str]
+    execution_date: str
+
+
+class CuratedMetadata(TypedDict):
+    """Metadata passed from curated storage to catalog registration."""
+
+    record_count: int
+    ingestion_date: str
+    curated_bucket: str
+    curated_s3_key: str | None
+
+
+class GlueMetadata(TypedDict):
+    """Glue catalog identifiers passed to downstream tasks."""
+
+    database: str
+    table: str
 
 
 # Load pipeline configuration
@@ -79,6 +111,7 @@ with DAG(
             .replace("{{ pipeline.name }}", PIPELINE_NAME)
             .replace("{{ ds }}", execution_date)
         )
+        raw_prefix = f"{raw_prefix}run_id={quote(context['run_id'], safe='')}/"
         s3_hook = S3Hook(aws_conn_id="aws_default")
         raw_s3_keys = []
         record_count = 0
@@ -88,15 +121,22 @@ with DAG(
 
         while page < max_pages:
             params = dict(source_config.get("params", {}))
+            updatedafter = context["data_interval_end"] - timedelta(
+                hours=source_config["updatedafter_lookback_hours"]
+            )
+            params["updatedafter"] = updatedafter.isoformat()
 
             if pagination["type"] == "offset":
                 params[pagination["limit_param"]] = pagination["default_limit"]
-                params[pagination["offset_param"]] = page * pagination["default_limit"]
+                params[pagination["offset_param"]] = (
+                    pagination.get("start_offset", 0) + page * pagination["default_limit"]
+                )
 
             response = http_hook.run(
                 endpoint=source_config["endpoint"],
                 data=params,
                 headers=source_config.get("headers", {}),
+                extra_options={"timeout": source_config["timeout_seconds"]},
             )
 
             if response.status_code != 200:
@@ -139,77 +179,180 @@ with DAG(
         }
 
     @task
-    def register_glue_table(extract_metadata, **context):
-        """
-        Register the curated data in AWS Glue Data Catalog.
-        """
-        from airflow.providers.amazon.aws.hooks.glue import GlueHook
-
+    def write_curated_data(extract_metadata: ExtractMetadata, run_id: str) -> CuratedMetadata:
+        """Parse raw pages and append a schema-checked Parquet batch to S3."""
         config = load_pipeline_config()
-        glue_hook = GlueHook(aws_conn_id="aws_default")
-        database = Variable.get("glue_database_staging")
-        table_name = PIPELINE_NAME
-        curated_bucket = Variable.get("s3_curated_bucket")
-        curated_prefix = config["destination"]["s3"]["curated_prefix"].replace(
-            "{{ pipeline.name }}", PIPELINE_NAME
-        )
+        destination = config["destination"]["s3"]
+        if destination["partition_by"] != ["ingestion_date"]:
+            raise AirflowException("Curated output currently requires ingestion_date partitioning.")
 
-        # For now, we'll create the table pointing to the curated location
-        # In practice, this would run after the transform step
+        ingestion_date = extract_metadata["execution_date"]
+        datetime.strptime(ingestion_date, "%Y-%m-%d")
+        if not run_id:
+            raise AirflowException("Airflow run_id is required to name the curated batch.")
+
+        s3_hook = S3Hook(aws_conn_id="aws_default")
+        events: list[EarthquakeEvent] = []
+        for raw_s3_uri in extract_metadata["raw_s3_keys"]:
+            parsed_uri = urlparse(raw_s3_uri)
+            if parsed_uri.scheme != "s3" or not parsed_uri.netloc or not parsed_uri.path.strip("/"):
+                raise AirflowException(f"Invalid raw S3 URI: {raw_s3_uri!r}")
+            response_text = s3_hook.read_key(
+                key=parsed_uri.path.lstrip("/"),
+                bucket_name=parsed_uri.netloc,
+            )
+            try:
+                response_data = json.loads(response_text)
+            except json.JSONDecodeError as error:
+                raise AirflowException(f"Raw S3 object is not valid JSON: {raw_s3_uri}") from error
+            events.extend(parse_earthquake_response(response_data))
+
+        expected_count = extract_metadata["record_count"]
+        if len(events) != expected_count:
+            raise AirflowException(
+                f"Parsed record count {len(events)} does not match extracted count "
+                f"{expected_count}."
+            )
+
+        curated_bucket = Variable.get("s3_curated_bucket")
+        curated_prefix = destination["curated_prefix"].replace("{{ pipeline.name }}", PIPELINE_NAME)
+        curated_s3_key = None
+        if events:
+            arrow_types = {
+                "string": pa.string(),
+                "double": pa.float64(),
+                "timestamp": pa.timestamp("us"),
+            }
+            model_fields = config["data_model"]["fields"]
+            try:
+                schema = pa.schema(
+                    [
+                        pa.field(
+                            field["name"],
+                            arrow_types[field["type"]],
+                            nullable=field["nullable"],
+                        )
+                        for field in model_fields
+                    ]
+                )
+            except KeyError as error:
+                raise AirflowException(
+                    f"Unsupported field type in data model: {error.args[0]!r}"
+                ) from error
+
+            rows = []
+            for event in events:
+                row = asdict(event)
+                # Glue timestamps are timezone-naive; encode the contract's UTC values as naive UTC.
+                for timestamp_field in ("event_time", "updated_at"):
+                    row[timestamp_field] = row[timestamp_field].astimezone(UTC).replace(tzinfo=None)
+                rows.append(row)
+
+            parquet_table = pa.Table.from_pylist(rows, schema=schema)
+            parquet_buffer = BytesIO()
+            pq.write_table(parquet_table, parquet_buffer, compression=destination["compression"])
+            safe_run_id = quote(run_id, safe="")
+            curated_s3_key = (
+                f"{curated_prefix}ingestion_date={ingestion_date}/part-{safe_run_id}.parquet"
+            )
+            s3_hook.load_bytes(
+                bytes_data=parquet_buffer.getvalue(),
+                key=curated_s3_key,
+                bucket_name=curated_bucket,
+                replace=True,
+            )
+
+        return {
+            "record_count": len(events),
+            "ingestion_date": ingestion_date,
+            "curated_bucket": curated_bucket,
+            "curated_s3_key": curated_s3_key,
+        }
+
+    @task
+    def register_glue_table(curated_metadata: CuratedMetadata) -> GlueMetadata:
+        """Create or update the Glue table and register the curated date partition."""
+        config = load_pipeline_config()
+        glue_config = config["destination"]["glue"]
+        s3_config = config["destination"]["s3"]
+        database = Variable.get("glue_database_staging")
+        table_name = glue_config["table_name"].replace("{{ pipeline.name }}", PIPELINE_NAME)
+        curated_bucket = curated_metadata["curated_bucket"]
+        curated_prefix = s3_config["curated_prefix"].replace("{{ pipeline.name }}", PIPELINE_NAME)
+        model_fields = config["data_model"]["fields"]
+        partition_names = s3_config["partition_by"]
+        storage_descriptor = {
+            "Location": f"s3://{curated_bucket}/{curated_prefix}",
+            "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+            "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+            "SerdeInfo": {
+                "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"
+            },
+            "Columns": [{"Name": field["name"], "Type": field["type"]} for field in model_fields],
+        }
         table_input = {
             "Name": table_name,
-            "StorageDescriptor": {
-                "Location": f"s3://{curated_bucket}/{curated_prefix}",
-                "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
-                "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
-                "SerdeInfo": {
-                    "SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
-                },
-                "Columns": [
-                    {"Name": "id", "Type": "string"},
-                    {"Name": "timestamp", "Type": "timestamp"},
-                    {"Name": "value", "Type": "double"},
-                    {"Name": "category", "Type": "string"},
-                    {"Name": "year", "Type": "int"},
-                    {"Name": "month", "Type": "int"},
-                    {"Name": "day", "Type": "int"},
-                ],
-            },
-            "PartitionKeys": [
-                {"Name": "year", "Type": "int"},
-                {"Name": "month", "Type": "int"},
-                {"Name": "day", "Type": "int"},
-            ],
+            "StorageDescriptor": storage_descriptor,
+            "PartitionKeys": [{"Name": name, "Type": "string"} for name in partition_names],
             "TableType": "EXTERNAL_TABLE",
             "Parameters": {
                 "classification": "parquet",
-                "compressionType": "snappy",
+                "compressionType": s3_config["compression"],
             },
         }
+        glue_client = AwsBaseHook(aws_conn_id="aws_default", client_type="glue").get_conn()
 
-        # Create database if not exists
         try:
-            glue_hook.get_database(database)
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "EntityNotFoundException":
-                glue_hook.create_database({"Name": database})
-            else:
+            glue_client.get_database(Name=database)
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "EntityNotFoundException":
                 raise
+            if not glue_config["create_database_if_not_exists"]:
+                raise
+            glue_client.create_database(DatabaseInput={"Name": database})
 
-        # Create or update table
         try:
-            glue_hook.get_table(database, table_name)
-            glue_hook.update_table(database, table_input)
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "EntityNotFoundException":
-                glue_hook.create_table(database, table_input)
-            else:
+            glue_client.get_table(DatabaseName=database, Name=table_name)
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "EntityNotFoundException":
                 raise
+            glue_client.create_table(DatabaseName=database, TableInput=table_input)
+        else:
+            glue_client.update_table(DatabaseName=database, TableInput=table_input)
+
+        curated_s3_key = curated_metadata["curated_s3_key"]
+        if curated_s3_key is not None:
+            ingestion_date = curated_metadata["ingestion_date"]
+            partition_location = (
+                f"s3://{curated_bucket}/{curated_prefix}ingestion_date={ingestion_date}/"
+            )
+            partition_input = {
+                "Values": [ingestion_date],
+                "StorageDescriptor": {**storage_descriptor, "Location": partition_location},
+            }
+            try:
+                glue_client.create_partition(
+                    DatabaseName=database,
+                    TableName=table_name,
+                    PartitionInput=partition_input,
+                )
+            except ClientError as error:
+                if error.response["Error"]["Code"] != "AlreadyExistsException":
+                    raise
+                existing_partition = glue_client.get_partition(
+                    DatabaseName=database,
+                    TableName=table_name,
+                    PartitionValues=[ingestion_date],
+                )["Partition"]
+                if existing_partition["StorageDescriptor"]["Location"] != partition_location:
+                    raise AirflowException(
+                        f"Glue partition {ingestion_date} points to an unexpected S3 location."
+                    ) from error
 
         return {"database": database, "table": table_name}
 
     @task
-    def transform_with_dbt(extract_metadata):
+    def transform_with_dbt(glue_metadata):
         """
         Run dbt models to transform the data.
         """
@@ -219,7 +362,7 @@ with DAG(
         )
 
     @task
-    def data_quality_checks(extract_metadata):
+    def data_quality_checks(transform_metadata):
         """
         Run data quality checks on the transformed data.
         """
@@ -230,9 +373,10 @@ with DAG(
 
     # Task dependencies
     extract_metadata = extract_data()
-    glue_metadata = register_glue_table(extract_metadata)
-    transform_result = transform_with_dbt(extract_metadata)
-    dq_result = data_quality_checks(extract_metadata)
+    curated_metadata = write_curated_data(extract_metadata)
+    glue_metadata = register_glue_table(curated_metadata)
+    transform_result = transform_with_dbt(glue_metadata)
+    dq_result = data_quality_checks(transform_result)
 
     # Set dependencies
-    extract_metadata >> glue_metadata >> transform_result >> dq_result
+    extract_metadata >> curated_metadata >> glue_metadata >> transform_result >> dq_result
