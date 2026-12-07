@@ -49,6 +49,6 @@ terraform.tfvars.backup
 *.tmp
 *.temp
 tmp/
-airflow-elt-project/.env.example
 .aider*
+!/TODO
 TODO
