@@ -22,7 +22,6 @@ variables:
 
   # Pipeline Settings
   pipeline_schedule: "@daily"
-  pipeline_start_date: "2024-01-01"
   pipeline_catchup: "false"
   pipeline_max_active_runs: "1"
 
@@ -35,3 +34,4 @@ variables:
   dbt_target: "staging"
   dbt_profiles_dir: "/opt/airflow/dbt"
   dbt_project_dir: "/opt/airflow/dbt"
+  dbt_command_timeout_seconds: "3600"
