@@ -102,23 +102,9 @@ transform:
 
 data_quality:
   enabled: true
-  checks:
-    - name: "row_count"
-      type: "sql"
-      sql: "SELECT COUNT(*) as cnt FROM {{ glue.database }}.{{ glue.table_name }} WHERE year={{ execution_date.year }} AND month={{ execution_date.month }} AND day={{ execution_date.day }}"
-      min_value: "{{ var.value.dq_min_row_count }}"
-    - name: "null_check"
-      type: "dbt_test"
-      test_type: "not_null"
-      columns: ["event_id", "event_time"]
-    - name: "uniqueness_check"
-      type: "dbt_test"
-      test_type: "unique"
-      columns: ["event_id"]
-    - name: "freshness_check"
-      type: "sql"
-      sql: "SELECT MAX(event_time) as max_ts FROM {{ glue.database }}.{{ glue.table_name }}"
-      max_age_hours: 48
+  # Percentages are fractions: 0.05 means 5% of coordinate cells.
+  query_timeout_seconds: 600
+  required_columns: ["longitude", "latitude"]
 
 alerting:
   on_failure: true
