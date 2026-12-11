@@ -5,3 +5,7 @@ __pycache__/
 .ruff_cache/
 airflow_test_home/
 tests/
+dbt/.user.yml
+dbt/dbt_packages/
+dbt/logs/
+dbt/target/

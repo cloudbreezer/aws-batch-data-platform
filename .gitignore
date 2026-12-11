@@ -54,5 +54,5 @@ terraform.tfvars.backup
 *.temp
 tmp/
 .aider*
-TODO
 !/TODO
+TODO
