@@ -52,6 +52,7 @@ services:
       - ./config/connections.yaml:/opt/airflow/config/connections.yaml
       - ./config/variables.yaml:/opt/airflow/config/variables.yaml
       - ./config/pipelines:/opt/airflow/config/pipelines:ro
+      - ./dbt:/opt/airflow/dbt:ro
       - airflow-logs-volume:/opt/airflow/logs
     ports:
       - "127.0.0.1:18080:8080"
@@ -90,6 +91,7 @@ services:
       - ./config/connections.yaml:/opt/airflow/config/connections.yaml
       - ./config/variables.yaml:/opt/airflow/config/variables.yaml
       - ./config/pipelines:/opt/airflow/config/pipelines:ro
+      - ./dbt:/opt/airflow/dbt:ro
       - airflow-logs-volume:/opt/airflow/logs
       - type: bind
         source: ${USERPROFILE}/.aws
