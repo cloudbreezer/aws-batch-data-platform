@@ -28,7 +28,6 @@ variables:
   # Data Quality Thresholds
   dq_min_row_count: "1"
   dq_max_null_pct: "0.05"
-  dq_max_duplicate_pct: "0.01"
 
   # dbt Settings
   dbt_target: "staging"
