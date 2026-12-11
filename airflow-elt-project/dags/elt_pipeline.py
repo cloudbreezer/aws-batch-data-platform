@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict, cast
 from urllib.parse import quote, urlparse
 
 import pyarrow as pa
@@ -31,6 +31,15 @@ from airflow.providers.http.hooks.http import HttpHook
 from botocore.exceptions import ClientError
 
 from airflow_elt_project.usgs_earthquake import EarthquakeEvent, parse_earthquake_response
+
+if TYPE_CHECKING:
+    from mypy_boto3_athena.client import AthenaClient
+    from mypy_boto3_glue.client import GlueClient
+    from mypy_boto3_glue.type_defs import (
+        PartitionInputTypeDef,
+        StorageDescriptorTypeDef,
+        TableInputTypeDef,
+    )
 
 
 class ExtractMetadata(TypedDict):
@@ -299,7 +308,7 @@ with DAG(
         curated_prefix = s3_config["curated_prefix"].replace("{{ pipeline.name }}", PIPELINE_NAME)
         model_fields = config["data_model"]["fields"]
         partition_names = s3_config["partition_by"]
-        storage_descriptor = {
+        storage_descriptor: StorageDescriptorTypeDef = {
             "Location": f"s3://{curated_bucket}/{curated_prefix}",
             "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
             "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
@@ -308,7 +317,7 @@ with DAG(
             },
             "Columns": [{"Name": field["name"], "Type": field["type"]} for field in model_fields],
         }
-        table_input = {
+        table_input: TableInputTypeDef = {
             "Name": table_name,
             "StorageDescriptor": storage_descriptor,
             "PartitionKeys": [{"Name": name, "Type": "string"} for name in partition_names],
@@ -318,7 +327,10 @@ with DAG(
                 "compressionType": s3_config["compression"],
             },
         }
-        glue_client = AwsBaseHook(aws_conn_id="aws_default", client_type="glue").get_conn()
+        glue_client = cast(
+            "GlueClient",
+            AwsBaseHook(aws_conn_id="aws_default", client_type="glue").get_conn(),
+        )
 
         try:
             glue_client.get_database(Name=database)
@@ -344,7 +356,7 @@ with DAG(
             partition_location = (
                 f"s3://{curated_bucket}/{curated_prefix}ingestion_date={ingestion_date}/"
             )
-            partition_input = {
+            partition_input: PartitionInputTypeDef = {
                 "Values": [ingestion_date],
                 "StorageDescriptor": {**storage_descriptor, "Location": partition_location},
             }
@@ -560,9 +572,10 @@ with DAG(
             sleep_time=DQ_ATHENA_POLL_INTERVAL_SECONDS,
         )
         if query_state != "SUCCEEDED":
-            execution = athena_hook.get_conn().get_query_execution(
-                QueryExecutionId=query_execution_id
-            )["QueryExecution"]
+            athena_client = cast("AthenaClient", athena_hook.get_conn())
+            execution = athena_client.get_query_execution(QueryExecutionId=query_execution_id)[
+                "QueryExecution"
+            ]
             status = execution["Status"]
             reason = (
                 status.get("StateChangeReason")
@@ -619,11 +632,12 @@ with DAG(
         }
 
     # Task dependencies
-    extract_metadata = extract_data()
-    curated_metadata = write_curated_data(extract_metadata)
-    glue_metadata = register_glue_table(curated_metadata)
-    transform_result = transform_with_dbt(glue_metadata)
-    dq_result = data_quality_checks(transform_result)
+    # Airflow accepts XComArg values here, but mypy treats the decorated tasks as plain callables.
+    extract_metadata = extract_data()  # type: ignore[arg-type, call-arg, misc]
+    curated_metadata = write_curated_data(extract_metadata)  # type: ignore[arg-type, call-arg, misc]
+    glue_metadata = register_glue_table(curated_metadata)  # type: ignore[arg-type, call-arg, misc]
+    transform_result = transform_with_dbt(glue_metadata)  # type: ignore[arg-type, call-arg, misc]
+    dq_result = data_quality_checks(transform_result)  # type: ignore[arg-type, call-arg, misc]
 
     # Set dependencies
     extract_metadata >> curated_metadata >> glue_metadata >> transform_result >> dq_result
