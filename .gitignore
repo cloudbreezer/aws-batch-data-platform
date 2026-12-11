@@ -15,6 +15,9 @@ htmlcov/
 # Airflow
 airflow_test_home/
 airflow-elt-project/airflow_test_home/
+airflow-elt-project/dbt/.user.yml
+airflow-elt-project/dbt/dbt_packages/
+airflow-elt-project/dbt/target/
 
 # Environment files (secrets)
 .env
@@ -34,6 +37,7 @@ Thumbs.db
 # Logs
 *.log
 logs/
+airflow-elt-project/dbt/logs/
 
 # Terraform
 *.tfstate
@@ -50,5 +54,5 @@ terraform.tfvars.backup
 *.temp
 tmp/
 .aider*
-!/TODO
 TODO
+!/TODO
