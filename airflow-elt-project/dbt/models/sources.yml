@@ -1,0 +1,9 @@
+version: 2
+
+sources:
+  - name: usgs
+    database: awsdatacatalog
+    schema: "{{ var('source_schema') }}"
+    tables:
+      - name: earthquake_events
+        identifier: "{{ var('source_table') }}"
