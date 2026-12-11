@@ -17,7 +17,7 @@ variables:
   glue_database_production: "elt_production"
 
   # Athena Workgroups
-  athena_workgroup_staging: "elt-staging"
+  athena_workgroup_staging: "cloudbreezer-batch-staging"
   athena_workgroup_production: "elt-production"
 
   # Pipeline Settings
