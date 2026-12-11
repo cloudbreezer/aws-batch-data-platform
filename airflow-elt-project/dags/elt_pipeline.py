@@ -6,6 +6,7 @@ Extracts data from a public API, loads to S3/Glue, transforms with dbt/Athena.
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import asdict
@@ -23,6 +24,7 @@ from airflow import DAG
 from airflow.decorators import task
 from airflow.exceptions import AirflowException
 from airflow.models import Variable
+from airflow.providers.amazon.aws.hooks.athena import AthenaHook
 from airflow.providers.amazon.aws.hooks.base_aws import AwsBaseHook
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.http.hooks.http import HttpHook
@@ -81,6 +83,7 @@ PIPELINE_START_DATE = "2024-01-01"
 PIPELINE_CATCHUP = False
 PIPELINE_MAX_ACTIVE_RUNS = 1
 PIPELINE_TAGS = ["elt", "portfolio", "aws"]
+DQ_ATHENA_POLL_INTERVAL_SECONDS = 5
 LOGGER = logging.getLogger(__name__)
 
 # Default arguments for the DAG
@@ -477,14 +480,143 @@ with DAG(
         }
 
     @task
-    def data_quality_checks(transform_metadata):
-        """
-        Run data quality checks on the transformed data.
-        """
-        raise NotImplementedError(
-            "Data quality checks not yet implemented."
-            "This task is a placeholder until Phase 3 integration is completed."
+    def data_quality_checks(
+        transform_metadata: TransformMetadata,
+    ) -> dict[str, str | int | float]:
+        """Measure row count and coordinate nulls in the dbt model."""
+        config = load_pipeline_config()
+        quality_config = config["data_quality"]
+        if not quality_config["enabled"]:
+            LOGGER.info("Data quality checks are disabled.")
+            return {"status": "skipped"}
+
+        database = transform_metadata["database"]
+        model = transform_metadata["model"]
+        required_columns = quality_config["required_columns"]
+        if not required_columns:
+            raise AirflowException("Data-quality required_columns must not be empty.")
+        identifier_pattern = r"[A-Za-z_][A-Za-z0-9_]*"
+        identifiers = [database, model, *required_columns]
+        if any(re.fullmatch(identifier_pattern, identifier) is None for identifier in identifiers):
+            raise AirflowException(
+                "Data-quality database, model, and column names must be SQL identifiers."
+            )
+
+        query_timeout_seconds = quality_config["query_timeout_seconds"]
+        if (
+            not isinstance(query_timeout_seconds, int)
+            or isinstance(query_timeout_seconds, bool)
+            or query_timeout_seconds <= 0
+        ):
+            raise AirflowException("Data-quality query_timeout_seconds must be a positive integer.")
+
+        try:
+            minimum_row_count = int(Variable.get("dq_min_row_count"))
+            maximum_null_pct = float(Variable.get("dq_max_null_pct"))
+        except (TypeError, ValueError) as error:
+            raise AirflowException("Data-quality thresholds must be numeric.") from error
+        if minimum_row_count < 0:
+            raise AirflowException("dq_min_row_count must not be negative.")
+        if not 0 <= maximum_null_pct <= 1:
+            raise AirflowException("dq_max_null_pct must be between 0 and 1.")
+
+        null_count_expression = " + ".join(
+            f"CASE WHEN {column} IS NULL THEN 1 ELSE 0 END" for column in required_columns
         )
+        table_name = f"{database}.{model}"
+        query = f"""
+            SELECT
+                COUNT(*) AS row_count,
+                COALESCE(SUM({null_count_expression}), 0) AS null_count
+            FROM {table_name}
+        """
+
+        athena_bucket = Variable.get("s3_athena_results_bucket")
+        workgroup = Variable.get("athena_workgroup_staging")
+        athena_output = (
+            config["destination"]["athena"]["output_location"]
+            .replace("{{ var.value.s3_athena_results_bucket }}", athena_bucket)
+            .replace("{{ pipeline.name }}", PIPELINE_NAME)
+        )
+        if not athena_output.startswith("s3://") or not athena_output.endswith("/"):
+            raise AirflowException(
+                f"Invalid Athena output location for data quality: {athena_output!r}"
+            )
+
+        athena_hook = AthenaHook(aws_conn_id="aws_default")
+        query_execution_id = athena_hook.run_query(
+            query=query,
+            query_context={"Database": database},
+            result_configuration={"OutputLocation": athena_output},
+            workgroup=workgroup,
+        )
+        query_state = athena_hook.poll_query_status(
+            query_execution_id,
+            max_polling_attempts=max(
+                1,
+                (query_timeout_seconds + DQ_ATHENA_POLL_INTERVAL_SECONDS - 1)
+                // DQ_ATHENA_POLL_INTERVAL_SECONDS,
+            ),
+            sleep_time=DQ_ATHENA_POLL_INTERVAL_SECONDS,
+        )
+        if query_state != "SUCCEEDED":
+            execution = athena_hook.get_conn().get_query_execution(
+                QueryExecutionId=query_execution_id
+            )["QueryExecution"]
+            status = execution["Status"]
+            reason = (
+                status.get("StateChangeReason")
+                or status.get("AthenaError", {}).get("ErrorMessage")
+                or "No failure details returned by Athena."
+            )
+            raise AirflowException(
+                f"Data-quality Athena query {query_execution_id} did not complete "
+                f"successfully (state {query_state or 'unknown'}): {reason}"
+            )
+
+        results = athena_hook.get_query_results(query_execution_id)
+        if results is None:
+            raise AirflowException(
+                f"Data-quality Athena query {query_execution_id} succeeded but returned no results."
+            )
+        rows = results.get("ResultSet", {}).get("Rows", [])
+        if len(rows) < 2:
+            raise AirflowException(
+                f"Data-quality Athena query {query_execution_id} returned no metric row."
+            )
+        try:
+            row_count, null_count = (int(cell["VarCharValue"]) for cell in rows[1]["Data"])
+        except (IndexError, KeyError, TypeError, ValueError) as error:
+            raise AirflowException(
+                f"Data-quality Athena query {query_execution_id} returned invalid metrics."
+            ) from error
+
+        null_pct = null_count / (row_count * len(required_columns)) if row_count else 0.0
+        LOGGER.info(
+            "Data-quality metrics for %s.%s: rows=%d, null_pct=%.2f%%",
+            database,
+            model,
+            row_count,
+            null_pct * 100,
+        )
+
+        failures = []
+        if row_count < minimum_row_count:
+            failures.append(f"row_count {row_count} is below minimum {minimum_row_count}")
+        if null_pct > maximum_null_pct:
+            failures.append(f"null_pct {null_pct:.4%} exceeds maximum {maximum_null_pct:.4%}")
+        if failures:
+            raise AirflowException(
+                f"Data-quality checks failed for {database}.{model}: " + "; ".join(failures)
+            )
+
+        return {
+            "status": "passed",
+            "database": database,
+            "model": model,
+            "row_count": row_count,
+            "null_pct": null_pct,
+        }
 
     # Task dependencies
     extract_metadata = extract_data()

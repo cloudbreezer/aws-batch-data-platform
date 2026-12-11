@@ -36,11 +36,10 @@ class TestPipelineConfig:
         assert "athena" in dest
 
     def test_data_quality_checks_defined(self, usgs_earthquake_pipeline_config):
-        """Test that data quality checks are configured."""
+        """Test that full-model data quality metrics are configured."""
         dq = usgs_earthquake_pipeline_config["data_quality"]
         assert dq["enabled"] is True
-        assert "checks" in dq
-        assert len(dq["checks"]) > 0
+        assert dq["required_columns"] == ["longitude", "latitude"]
 
 
 class TestExtractLogic:
@@ -710,28 +709,158 @@ class TestTransformLogic:
 class TestDataQuality:
     """Tests for data quality checks."""
 
-    def test_row_count_check_config(self, usgs_earthquake_pipeline_config):
-        """Test row count check configuration."""
-        checks = usgs_earthquake_pipeline_config["data_quality"]["checks"]
-        row_count_check = next((c for c in checks if c["name"] == "row_count"), None)
-        assert row_count_check is not None
-        assert row_count_check["type"] == "sql"
-        assert "min_value" in row_count_check
+    def _run_quality_check(
+        self,
+        config,
+        metric_values: tuple[int, int],
+        query_state: str = "SUCCEEDED",
+        query_reason: str = "",
+    ):
+        from dags.elt_pipeline import dag
 
-    def test_null_check_config(self, usgs_earthquake_pipeline_config):
-        """Test null check configuration."""
-        checks = usgs_earthquake_pipeline_config["data_quality"]["checks"]
-        null_check = next((c for c in checks if c["name"] == "null_check"), None)
-        assert null_check is not None
-        assert null_check["type"] == "dbt_test"
-        assert null_check["test_type"] == "not_null"
+        hook = Mock()
+        hook.run_query.return_value = "query-id"
+        hook.poll_query_status.return_value = query_state
+        hook.get_query_results.return_value = {
+            "ResultSet": {
+                "Rows": [
+                    {"Data": [{"VarCharValue": name} for name in ("rows", "nulls")]},
+                    {"Data": [{"VarCharValue": str(value)} for value in metric_values]},
+                ]
+            }
+        }
+        hook.get_conn.return_value.get_query_execution.return_value = {
+            "QueryExecution": {"Status": {"State": query_state, "StateChangeReason": query_reason}}
+        }
+        values = {
+            "dq_min_row_count": "1",
+            "dq_max_null_pct": "0.05",
+            "s3_athena_results_bucket": "test-results-bucket",
+            "athena_workgroup_staging": "test-workgroup",
+        }
+        variable = Mock()
+        variable.get.side_effect = lambda key: values[key]
+        data_quality_checks = dag.get_task("data_quality_checks").python_callable
 
-    def test_uniqueness_check_config(self, usgs_earthquake_pipeline_config):
-        """Test uniqueness check configuration."""
-        checks = usgs_earthquake_pipeline_config["data_quality"]["checks"]
-        unique_check = next((c for c in checks if c["name"] == "uniqueness_check"), None)
-        assert unique_check is not None
-        assert unique_check["test_type"] == "unique"
+        with patch.dict(
+            data_quality_checks.__globals__,
+            {
+                "AthenaHook": Mock(return_value=hook),
+                "Variable": variable,
+                "load_pipeline_config": Mock(return_value=config),
+            },
+        ):
+            result = data_quality_checks(
+                {
+                    "database": "elt_staging",
+                    "model": "earthquakes_current",
+                    "source_table": "usgs_earthquake_pipeline",
+                }
+            )
+        return result, hook
+
+    def test_data_quality_config_targets_coordinates_not_checked_by_dbt(
+        self, usgs_earthquake_pipeline_config
+    ):
+        """Configure the null-rate check only for coordinates not checked by dbt."""
+        quality = usgs_earthquake_pipeline_config["data_quality"]
+
+        assert quality["enabled"] is True
+        assert quality["required_columns"] == ["longitude", "latitude"]
+        assert "unique_key" not in quality
+
+    def test_data_quality_checks_pass_and_query_the_transformed_model(
+        self, usgs_earthquake_pipeline_config
+    ):
+        """Run metrics on the full dbt model and return them when thresholds pass."""
+        result, hook = self._run_quality_check(
+            usgs_earthquake_pipeline_config,
+            metric_values=(100, 2),
+        )
+
+        assert result["status"] == "passed"
+        assert result["row_count"] == 100
+        assert result["null_pct"] == pytest.approx(0.01)
+        assert "duplicate_pct" not in result
+        query_arguments = hook.run_query.call_args.kwargs
+        query = query_arguments["query"]
+        assert "FROM elt_staging.earthquakes_current" in query
+        assert "ingestion_date" not in query
+        assert query_arguments["query_context"] == {"Database": "elt_staging"}
+        assert query_arguments["result_configuration"] == {
+            "OutputLocation": "s3://test-results-bucket/usgs_earthquake_pipeline/"
+        }
+        assert query_arguments["workgroup"] == "test-workgroup"
+        hook.poll_query_status.assert_called_once_with(
+            "query-id",
+            max_polling_attempts=120,
+            sleep_time=5,
+        )
+
+    @pytest.mark.parametrize(
+        ("metric_values", "message"),
+        [
+            ((0, 0), "row_count 0 is below minimum 1"),
+            ((100, 11), "null_pct 5.5000% exceeds maximum 5.0000%"),
+        ],
+    )
+    def test_data_quality_checks_fail_when_metrics_exceed_thresholds(
+        self, usgs_earthquake_pipeline_config, metric_values, message
+    ):
+        """Fail with a specific explanation when a quality threshold is exceeded."""
+        from airflow.exceptions import AirflowException
+
+        from dags.elt_pipeline import dag
+
+        hook = Mock()
+        hook.run_query.return_value = "query-id"
+        hook.poll_query_status.return_value = "SUCCEEDED"
+        hook.get_query_results.return_value = {
+            "ResultSet": {
+                "Rows": [
+                    {"Data": [{}] * 4},
+                    {"Data": [{"VarCharValue": str(value)} for value in metric_values]},
+                ]
+            }
+        }
+        values = {
+            "dq_min_row_count": "1",
+            "dq_max_null_pct": "0.05",
+            "s3_athena_results_bucket": "test-results-bucket",
+            "athena_workgroup_staging": "test-workgroup",
+        }
+        variable = Mock()
+        variable.get.side_effect = lambda key: values[key]
+        data_quality_checks = dag.get_task("data_quality_checks").python_callable
+
+        with patch.dict(
+            data_quality_checks.__globals__,
+            {
+                "AthenaHook": Mock(return_value=hook),
+                "Variable": variable,
+                "load_pipeline_config": Mock(return_value=usgs_earthquake_pipeline_config),
+            },
+        ):
+            with pytest.raises(AirflowException, match=message):
+                data_quality_checks(
+                    {
+                        "database": "elt_staging",
+                        "model": "earthquakes_current",
+                        "source_table": "usgs_earthquake_pipeline",
+                    }
+                )
+
+    def test_data_quality_checks_report_athena_query_failure(self, usgs_earthquake_pipeline_config):
+        """Surface Athena's failure state and reason instead of treating it as empty data."""
+        from airflow.exceptions import AirflowException
+
+        with pytest.raises(AirflowException, match=r"state FAILED\): invalid table"):
+            self._run_quality_check(
+                usgs_earthquake_pipeline_config,
+                metric_values=(0, 0),
+                query_state="FAILED",
+                query_reason="invalid table",
+            )
 
 
 if __name__ == "__main__":
