@@ -8,7 +8,7 @@ connections:
     conn_type: aws
     description: "Default AWS connection using local profile"
     extra:
-      region_name: "{{ var.value.aws_default_region }}"
+      region_name: "us-east-1"
       # For local dev: uses AWS_PROFILE from environment
       # For production: uses IAM role attached to Airflow worker
 
@@ -16,22 +16,8 @@ connections:
   - conn_id: source_api
     conn_type: http
     description: "Connection to the public source API"
-    host: "{{ var.value.source_api_base_url }}"
-    extra:
-      timeout: 30
-      # Add headers if API requires authentication
-      # headers: '{"Authorization": "Bearer {{ var.value.source_api_key }}"}'
-
-  # PostgreSQL connection for Airflow metadata (already configured via env vars)
-  # This is for reference - actual connection is set via AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
-  - conn_id: postgres_default
-    conn_type: postgres
-    description: "Airflow metadata database"
-    host: postgres
-    port: 5432
-    login: airflow
-    password: airflow
-    schema: airflow
+    host: "https://earthquake.usgs.gov"
+    extra: {}
 
   # Athena connection for dbt and SQL execution
   - conn_id: athena_default

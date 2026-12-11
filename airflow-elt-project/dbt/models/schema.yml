@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: earthquakes_current
+    description: Latest known USGS record for each earthquake event.
+    columns:
+      - name: event_id
+        description: Stable USGS earthquake event identifier.
+        data_tests:
+          - not_null
+          - unique
+      - name: event_time
+        data_tests:
+          - not_null
+      - name: updated_at
+        data_tests:
+          - not_null

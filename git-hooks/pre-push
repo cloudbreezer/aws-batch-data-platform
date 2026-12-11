@@ -22,7 +22,7 @@ case "$OS" in
 esac
 
 uv run --project "$PROJECT" ruff check "$PROJECT/"
-uv run --project "$PROJECT" mypy --follow-imports=skip "$PROJECT/"
+uv run --project "$PROJECT" mypy --config-file "$PROJECT/pyproject.toml" --follow-imports=skip "$PROJECT/"
 
 if [ "$RUN_AIRFLOW_TESTS" -eq 1 ]; then
   uv run --project "$PROJECT" pytest -c "$PROJECT/pyproject.toml" "$PROJECT/tests"

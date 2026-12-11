@@ -13,15 +13,21 @@ pipeline:
 source:
   type: "http"
   connection_id: "source_api"
-  endpoint: "{{ var.value.source_api_endpoint }}"
+  endpoint: "/fdsnws/event/1/query"
   method: "GET"
-  params: {}
+  params:
+    format: "geojson"
+    starttime: "1900-01-01"
+    orderby: "time"
   headers: {}
+  timeout_seconds: 30
+  updatedafter_lookback_hours: 48
   pagination:
     type: "offset"  # or "cursor", "page_token"
     limit_param: "limit"
     offset_param: "offset"
-    default_limit: 100
+    start_offset: 1
+    default_limit: 1000
     max_pages: 10
 
 data_model:
@@ -74,7 +80,7 @@ destination:
     curated_prefix: "curated/{{ pipeline.name }}/"
     file_format: "parquet"
     compression: "snappy"
-    partition_by: ["year", "month", "day"]
+    partition_by: ["ingestion_date"]
   
   glue:
     database: "{{ var.value.glue_database_staging }}"
@@ -96,23 +102,9 @@ transform:
 
 data_quality:
   enabled: true
-  checks:
-    - name: "row_count"
-      type: "sql"
-      sql: "SELECT COUNT(*) as cnt FROM {{ glue.database }}.{{ glue.table_name }} WHERE year={{ execution_date.year }} AND month={{ execution_date.month }} AND day={{ execution_date.day }}"
-      min_value: "{{ var.value.dq_min_row_count }}"
-    - name: "null_check"
-      type: "dbt_test"
-      test_type: "not_null"
-      columns: ["event_id", "event_time"]
-    - name: "uniqueness_check"
-      type: "dbt_test"
-      test_type: "unique"
-      columns: ["event_id"]
-    - name: "freshness_check"
-      type: "sql"
-      sql: "SELECT MAX(event_time) as max_ts FROM {{ glue.database }}.{{ glue.table_name }}"
-      max_age_hours: 48
+  # Percentages are fractions: 0.05 means 5% of coordinate cells.
+  query_timeout_seconds: 600
+  required_columns: ["longitude", "latitude"]
 
 alerting:
   on_failure: true

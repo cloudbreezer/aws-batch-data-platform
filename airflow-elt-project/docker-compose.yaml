@@ -6,7 +6,7 @@ services:
     container_name: airflow-postgres
     environment:
       POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in airflow-elt-project/.env}"
       POSTGRES_DB: airflow
     volumes:
       - postgres-db-volume:/var/lib/postgresql/data
@@ -19,30 +19,43 @@ services:
       - airflow-network
 
   airflow-webserver:
-    image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:2.9.1-python3.11}
+    build: .
+    image: ${AIRFLOW_IMAGE_NAME:-aws-batch-data-platform-airflow:local}
     container_name: airflow-webserver
     entrypoint: /bin/bash
-    command: -c "airflow db migrate && airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com && airflow webserver"
+    command:
+      - -c
+      - >-
+        airflow db migrate &&
+        (airflow users create --username admin --password "$$_AIRFLOW_WWW_USER_PASSWORD" --firstname Admin --lastname User
+        --role Admin --email admin@example.com ||
+        airflow users list --output json | grep -q '"username": "admin"') &&
+        airflow webserver
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: '60'
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-changeme}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in airflow-elt-project/.env}@postgres:5432/airflow"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_WEBSERVER_SECRET_KEY:?Set AIRFLOW_WEBSERVER_SECRET_KEY in airflow-elt-project/.env}"
       AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
       AIRFLOW__LOGGING__COLOR_LOG: 'false'
       _AIRFLOW_WWW_USER_CREATE: 'true'
       _AIRFLOW_WWW_USER_USERNAME: admin
-      _AIRFLOW_WWW_USER_PASSWORD: admin
+      _AIRFLOW_WWW_USER_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in airflow-elt-project/.env}"
+      AWS_PROFILE: ${AWS_PROFILE:-default}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
     volumes:
       - ./dags:/opt/airflow/dags
       - ./config/airflow.cfg:/opt/airflow/airflow.cfg
       - ./scripts:/opt/airflow/scripts
+      - ./airflow_elt_project:/opt/airflow/airflow_elt_project:ro
       - ./config/connections.yaml:/opt/airflow/config/connections.yaml
       - ./config/variables.yaml:/opt/airflow/config/variables.yaml
+      - ./config/pipelines:/opt/airflow/config/pipelines:ro
+      - ./dbt:/opt/airflow/dbt:ro
       - airflow-logs-volume:/opt/airflow/logs
     ports:
-      - "8080:8080"
+      - "127.0.0.1:18080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -55,7 +68,8 @@ services:
       retries: 5
 
   airflow-scheduler:
-    image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:2.9.1-python3.11}
+    build: .
+    image: ${AIRFLOW_IMAGE_NAME:-aws-batch-data-platform-airflow:local}
     container_name: airflow-scheduler
     entrypoint: /bin/bash
     command: -c "airflow db migrate && airflow scheduler"
@@ -63,17 +77,26 @@ services:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: '60'
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-changeme}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in airflow-elt-project/.env}@postgres:5432/airflow"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_WEBSERVER_SECRET_KEY:?Set AIRFLOW_WEBSERVER_SECRET_KEY in airflow-elt-project/.env}"
       AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
       AIRFLOW__LOGGING__COLOR_LOG: 'false'
+      AWS_PROFILE: ${AWS_PROFILE:-default}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
     volumes:
       - ./dags:/opt/airflow/dags
       - ./config/airflow.cfg:/opt/airflow/airflow.cfg
       - ./scripts:/opt/airflow/scripts
+      - ./airflow_elt_project:/opt/airflow/airflow_elt_project:ro
       - ./config/connections.yaml:/opt/airflow/config/connections.yaml
       - ./config/variables.yaml:/opt/airflow/config/variables.yaml
+      - ./config/pipelines:/opt/airflow/config/pipelines:ro
+      - ./dbt:/opt/airflow/dbt:ro
       - airflow-logs-volume:/opt/airflow/logs
+      - type: bind
+        source: ${USERPROFILE}/.aws
+        target: /home/airflow/.aws
+        read_only: true
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,7 +104,8 @@ services:
       - airflow-network
 
   airflow-init:
-    image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:2.9.1-python3.11}
+    build: .
+    image: ${AIRFLOW_IMAGE_NAME:-aws-batch-data-platform-airflow:local}
     container_name: airflow-init
     entrypoint: /bin/bash
     command: -c "airflow db migrate"
@@ -89,14 +113,19 @@ services:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: '60'
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-changeme}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in airflow-elt-project/.env}@postgres:5432/airflow"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_WEBSERVER_SECRET_KEY:?Set AIRFLOW_WEBSERVER_SECRET_KEY in airflow-elt-project/.env}"
     volumes:
       - ./dags:/opt/airflow/dags
       - ./config/airflow.cfg:/opt/airflow/airflow.cfg
       - ./scripts:/opt/airflow/scripts
       - ./config/connections.yaml:/opt/airflow/config/connections.yaml
       - ./config/variables.yaml:/opt/airflow/config/variables.yaml
+      - ./config/pipelines:/opt/airflow/config/pipelines:ro
+      - type: bind
+        source: ${USERPROFILE}/.aws
+        target: /home/airflow/.aws
+        read_only: true
     depends_on:
       postgres:
         condition: service_healthy

@@ -36,6 +36,12 @@ variable "athena_workgroup_name" {
   type        = string
 }
 
+variable "enforce_workgroup_configuration" {
+  description = "Whether Athena overrides client-side query result and CTAS settings"
+  type        = bool
+  default     = true
+}
+
 variable "tags" {
   description = "Tags to apply to all resources"
   type        = map(string)

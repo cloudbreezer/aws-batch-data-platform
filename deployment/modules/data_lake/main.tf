@@ -61,7 +61,7 @@ resource "aws_athena_workgroup" "default" {
   description = "Athena workgroup for ${var.environment} ELT pipeline"
 
   configuration {
-    enforce_workgroup_configuration    = true
+    enforce_workgroup_configuration    = var.enforce_workgroup_configuration
     publish_cloudwatch_metrics_enabled = true
 
     result_configuration {

@@ -6,6 +6,7 @@ This script reads the YAML configuration and creates/updates Airflow connections
 Run it after Airflow starts: `make init-connections`
 """
 
+import json
 import os
 import sys
 from typing import Any, cast
@@ -48,9 +49,7 @@ def create_or_update_connection(session: DBSession, conn_config: dict) -> Connec
 
     # Handle extra fields (JSON)
     extra = conn_config.get("extra", {})
-    if extra:
-        import json
-        conn.extra = json.dumps(extra)
+    conn.extra = json.dumps(extra or {})
 
     session.add(conn)
     return conn

@@ -19,10 +19,14 @@ USER airflow
 # Using constraints from the base image to ensure compatibility
 RUN pip install --no-cache-dir \
     "apache-airflow-providers-amazon==8.16.0" \
-    "apache-airflow-providers-common-sql==1.7.0" \
+    "apache-airflow-providers-common-sql==1.10.0" \
     "apache-airflow-providers-http==4.8.0" \
     "dbt-athena-community==1.8.1" \
-    "dbt-core==1.8.0"
+    "dbt-core==1.8.0" \
+    "pyarrow==15.0.0"
+
+COPY --chown=airflow:root airflow_elt_project /opt/airflow/airflow_elt_project
 
 # Set Airflow home (already set in base image, but explicit for clarity)
-ENV AIRFLOW_HOME=/opt/airflow
+ENV AIRFLOW_HOME=/opt/airflow \
+    PYTHONPATH=/opt/airflow
