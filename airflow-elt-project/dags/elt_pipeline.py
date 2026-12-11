@@ -4,9 +4,15 @@ Extracts data from a public API, loads to S3/Glue, transforms with dbt/Athena.
 """
 
 import json
+import logging
+import os
+import shutil
+import subprocess
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TypedDict
 from urllib.parse import quote, urlparse
 
@@ -49,6 +55,14 @@ class GlueMetadata(TypedDict):
     table: str
 
 
+class TransformMetadata(TypedDict):
+    """dbt model identifiers passed to downstream tasks."""
+
+    database: str
+    model: str
+    source_table: str
+
+
 # Load pipeline configuration
 def load_pipeline_config():
     """Load and validate pipeline configuration."""
@@ -67,6 +81,7 @@ PIPELINE_START_DATE = "2024-01-01"
 PIPELINE_CATCHUP = False
 PIPELINE_MAX_ACTIVE_RUNS = 1
 PIPELINE_TAGS = ["elt", "portfolio", "aws"]
+LOGGER = logging.getLogger(__name__)
 
 # Default arguments for the DAG
 default_args = {
@@ -352,14 +367,114 @@ with DAG(
         return {"database": database, "table": table_name}
 
     @task
-    def transform_with_dbt(glue_metadata):
-        """
-        Run dbt models to transform the data.
-        """
-        raise NotImplementedError(
-            "dbt/Athena transform not yet implemented."
-            "This task is a placeholder until Phase 2/3 integration is completed."
+    def transform_with_dbt(glue_metadata: GlueMetadata) -> TransformMetadata:
+        """Build and test the tagged current-state model with dbt on Athena."""
+        config = load_pipeline_config()
+        transform_config = config["transform"]
+        project_dir = Path(Variable.get("dbt_project_dir"))
+        profiles_dir = Path(Variable.get("dbt_profiles_dir"))
+        if not (project_dir / "dbt_project.yml").is_file():
+            raise AirflowException(f"dbt project file not found: {project_dir / 'dbt_project.yml'}")
+        if not (profiles_dir / "profiles.yml").is_file():
+            raise AirflowException(f"dbt profiles file not found: {profiles_dir / 'profiles.yml'}")
+
+        dbt_executable = shutil.which("dbt")
+        if dbt_executable is None:
+            raise AirflowException("dbt executable was not found on the Airflow worker PATH.")
+
+        target = Variable.get("dbt_target")
+        athena_bucket = Variable.get("s3_athena_results_bucket")
+        curated_bucket = Variable.get("s3_curated_bucket")
+        workgroup = Variable.get("athena_workgroup_staging")
+        region = Variable.get("aws_default_region")
+        profile = Variable.get("aws_profile", default_var="default")
+        try:
+            timeout = int(Variable.get("dbt_command_timeout_seconds", default_var="3600"))
+        except ValueError as error:
+            raise AirflowException("dbt_command_timeout_seconds must be an integer.") from error
+        if timeout <= 0:
+            raise AirflowException("dbt_command_timeout_seconds must be greater than zero.")
+
+        athena_output = (
+            config["destination"]["athena"]["output_location"]
+            .replace("{{ var.value.s3_athena_results_bucket }}", athena_bucket)
+            .replace("{{ pipeline.name }}", PIPELINE_NAME)
         )
+        if not athena_output.startswith("s3://") or not athena_output.endswith("/"):
+            raise AirflowException(f"Invalid Athena output location for dbt: {athena_output!r}")
+
+        model_tag = transform_config["models_tag"].replace("{{ pipeline.name }}", PIPELINE_NAME)
+        dbt_variables = json.dumps(
+            {
+                "source_schema": glue_metadata["database"],
+                "source_table": glue_metadata["table"],
+            }
+        )
+        command = [
+            dbt_executable,
+            "build",
+            "--project-dir",
+            str(project_dir),
+            "--target",
+            target,
+            "--select",
+            f"tag:{model_tag}",
+            "--vars",
+            dbt_variables,
+        ]
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AWS_PROFILE": profile,
+                "AWS_DEFAULT_REGION": region,
+                "DBT_SCHEMA": glue_metadata["database"],
+                "DBT_ATHENA_S3_STAGING_DIR": athena_output,
+                "DBT_ATHENA_S3_DATA_DIR": (f"s3://{curated_bucket}/dbt/{PIPELINE_NAME}/"),
+                "DBT_ATHENA_WORK_GROUP": workgroup,
+            }
+        )
+
+        with TemporaryDirectory(prefix="airflow-dbt-") as temporary_directory:
+            writable_dir = Path(temporary_directory)
+            writable_profiles_dir = writable_dir / "profiles"
+            writable_profiles_dir.mkdir()
+            shutil.copyfile(profiles_dir / "profiles.yml", writable_profiles_dir / "profiles.yml")
+            command.extend(
+                [
+                    "--profiles-dir",
+                    str(writable_profiles_dir),
+                    "--target-path",
+                    str(writable_dir / "target"),
+                    "--log-path",
+                    str(writable_dir / "logs"),
+                ]
+            )
+            try:
+                result = subprocess.run(
+                    command,
+                    cwd=project_dir,
+                    env=environment,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.CalledProcessError as error:
+                details = (error.stderr or error.stdout or "").strip()
+                raise AirflowException(
+                    f"dbt build failed with exit code {error.returncode}: {details}"
+                ) from error
+            except subprocess.TimeoutExpired as error:
+                raise AirflowException(
+                    f"dbt build exceeded its {timeout}-second timeout."
+                ) from error
+
+        LOGGER.info("dbt build completed: %s", result.stdout.strip())
+        return {
+            "database": glue_metadata["database"],
+            "model": "earthquakes_current",
+            "source_table": glue_metadata["table"],
+        }
 
     @task
     def data_quality_checks(transform_metadata):

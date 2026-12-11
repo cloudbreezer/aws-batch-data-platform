@@ -1,5 +1,7 @@
 """Unit tests for the ELT pipeline."""
 
+import shutil
+import subprocess
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -490,11 +492,214 @@ class TestCuratedStorage:
 class TestTransformLogic:
     """Tests for transformation logic."""
 
-    def test_dbt_model_selection(self):
-        """Test that dbt model selection uses correct tag."""
-        # This would test the dbt command construction
-        model_tag = "pipeline:usgs_earthquake_pipeline"
-        assert model_tag == "pipeline:usgs_earthquake_pipeline"
+    def test_transform_with_dbt_runs_tagged_build(self, tmp_path, usgs_earthquake_pipeline_config):
+        """Build the current-state dbt model with the registered Glue source."""
+        import json
+        from pathlib import Path
+
+        from dags.elt_pipeline import dag
+
+        project_dir = tmp_path / "dbt"
+        project_dir.mkdir()
+        (project_dir / "dbt_project.yml").write_text("name: test\n", encoding="utf-8")
+        (project_dir / "profiles.yml").write_text("profile: test\n", encoding="utf-8")
+        values = {
+            "dbt_project_dir": str(project_dir),
+            "dbt_profiles_dir": str(project_dir),
+            "dbt_target": "staging",
+            "s3_athena_results_bucket": "test-results-bucket",
+            "s3_curated_bucket": "test-curated-bucket",
+            "glue_database_staging": "elt_staging",
+            "athena_workgroup_staging": "elt-staging",
+            "aws_default_region": "us-east-1",
+            "aws_profile": "default",
+            "dbt_command_timeout_seconds": "3600",
+        }
+        variable = Mock()
+        variable.get.side_effect = lambda key, **kwargs: values[key]
+
+        def run_dbt(command: list[str], **kwargs: object) -> Mock:
+            profiles_path = Path(command[command.index("--profiles-dir") + 1])
+            assert (profiles_path / "profiles.yml").read_text(encoding="utf-8") == "profile: test\n"
+            return Mock(stdout="Completed successfully", stderr="")
+
+        run = Mock(side_effect=run_dbt)
+        transform_with_dbt = dag.get_task("transform_with_dbt").python_callable
+
+        with (
+            patch.dict(
+                transform_with_dbt.__globals__,
+                {
+                    "Variable": variable,
+                    "load_pipeline_config": Mock(return_value=usgs_earthquake_pipeline_config),
+                    "shutil": shutil,
+                    "subprocess": subprocess,
+                },
+            ),
+            patch("shutil.which", return_value="dbt"),
+            patch("subprocess.run", run),
+        ):
+            result = transform_with_dbt({"database": "elt_staging", "table": "usgs_events"})
+
+        command = run.call_args.args[0]
+        assert command[:2] == ["dbt", "build"]
+        assert command[command.index("--select") + 1] == "tag:pipeline:usgs_earthquake_pipeline"
+        profiles_dir = command[command.index("--profiles-dir") + 1]
+        writable_dir = str(Path(profiles_dir).parent)
+        assert profiles_dir != str(project_dir)
+        assert not (Path(profiles_dir) / "profiles.yml").exists()
+        assert command[command.index("--target-path") + 1].startswith(writable_dir)
+        assert command[command.index("--log-path") + 1].startswith(writable_dir)
+        assert json.loads(command[command.index("--vars") + 1]) == {
+            "source_schema": "elt_staging",
+            "source_table": "usgs_events",
+        }
+        assert run.call_args.kwargs["cwd"] == project_dir
+        assert run.call_args.kwargs["timeout"] == 3600
+        assert run.call_args.kwargs["env"]["DBT_ATHENA_S3_STAGING_DIR"] == (
+            "s3://test-results-bucket/usgs_earthquake_pipeline/"
+        )
+        assert result == {
+            "database": "elt_staging",
+            "model": "earthquakes_current",
+            "source_table": "usgs_events",
+        }
+
+    def test_transform_with_dbt_surfaces_build_failure(
+        self, tmp_path, usgs_earthquake_pipeline_config
+    ):
+        from airflow.exceptions import AirflowException
+
+        from dags.elt_pipeline import dag
+
+        project_dir = tmp_path / "dbt"
+        project_dir.mkdir()
+        (project_dir / "dbt_project.yml").touch()
+        (project_dir / "profiles.yml").touch()
+        values = {
+            "dbt_project_dir": str(project_dir),
+            "dbt_profiles_dir": str(project_dir),
+            "dbt_target": "staging",
+            "s3_athena_results_bucket": "test-results-bucket",
+            "s3_curated_bucket": "test-curated-bucket",
+            "glue_database_staging": "elt_staging",
+            "athena_workgroup_staging": "elt-staging",
+            "aws_default_region": "us-east-1",
+            "aws_profile": "default",
+            "dbt_command_timeout_seconds": "3600",
+        }
+        variable = Mock()
+        variable.get.side_effect = lambda key, **kwargs: values[key]
+        run = Mock(
+            side_effect=subprocess.CalledProcessError(
+                1, ["dbt", "build"], output="dbt output", stderr="Athena query failed"
+            )
+        )
+        transform_with_dbt = dag.get_task("transform_with_dbt").python_callable
+
+        with (
+            patch.dict(
+                transform_with_dbt.__globals__,
+                {
+                    "Variable": variable,
+                    "load_pipeline_config": Mock(return_value=usgs_earthquake_pipeline_config),
+                    "shutil": shutil,
+                    "subprocess": subprocess,
+                },
+            ),
+            patch("shutil.which", return_value="dbt"),
+            patch("subprocess.run", run),
+        ):
+            with pytest.raises(AirflowException, match="Athena query failed"):
+                transform_with_dbt({"database": "elt_staging", "table": "usgs_events"})
+
+    def test_transform_with_dbt_rejects_missing_project_file(
+        self, tmp_path, usgs_earthquake_pipeline_config
+    ):
+        from airflow.exceptions import AirflowException
+
+        from dags.elt_pipeline import dag
+
+        project_dir = tmp_path / "missing-dbt-project"
+        project_dir.mkdir()
+        values = {
+            "dbt_project_dir": str(project_dir),
+            "dbt_profiles_dir": str(project_dir),
+            "dbt_target": "staging",
+            "s3_athena_results_bucket": "test-results-bucket",
+            "s3_curated_bucket": "test-curated-bucket",
+            "glue_database_staging": "elt_staging",
+            "athena_workgroup_staging": "elt-staging",
+            "aws_default_region": "us-east-1",
+            "aws_profile": "default",
+            "dbt_command_timeout_seconds": "3600",
+        }
+        variable = Mock()
+        variable.get.side_effect = lambda key, **kwargs: values[key]
+        run = Mock()
+        transform_with_dbt = dag.get_task("transform_with_dbt").python_callable
+
+        with (
+            patch.dict(
+                transform_with_dbt.__globals__,
+                {
+                    "Variable": variable,
+                    "load_pipeline_config": Mock(return_value=usgs_earthquake_pipeline_config),
+                    "shutil": shutil,
+                    "subprocess": subprocess,
+                },
+            ),
+            patch("shutil.which", return_value="dbt"),
+            patch("subprocess.run", run),
+        ):
+            with pytest.raises(AirflowException, match="dbt_project.yml"):
+                transform_with_dbt({"database": "elt_staging", "table": "usgs_events"})
+
+        run.assert_not_called()
+
+    def test_transform_with_dbt_reports_command_timeout(
+        self, tmp_path, usgs_earthquake_pipeline_config
+    ):
+        from airflow.exceptions import AirflowException
+
+        from dags.elt_pipeline import dag
+
+        project_dir = tmp_path / "dbt"
+        project_dir.mkdir()
+        (project_dir / "dbt_project.yml").touch()
+        (project_dir / "profiles.yml").touch()
+        values = {
+            "dbt_project_dir": str(project_dir),
+            "dbt_profiles_dir": str(project_dir),
+            "dbt_target": "staging",
+            "s3_athena_results_bucket": "test-results-bucket",
+            "s3_curated_bucket": "test-curated-bucket",
+            "glue_database_staging": "elt_staging",
+            "athena_workgroup_staging": "elt-staging",
+            "aws_default_region": "us-east-1",
+            "aws_profile": "default",
+            "dbt_command_timeout_seconds": "3600",
+        }
+        variable = Mock()
+        variable.get.side_effect = lambda key, **kwargs: values[key]
+        run = Mock(side_effect=subprocess.TimeoutExpired(cmd=["dbt", "build"], timeout=3600))
+        transform_with_dbt = dag.get_task("transform_with_dbt").python_callable
+
+        with (
+            patch.dict(
+                transform_with_dbt.__globals__,
+                {
+                    "Variable": variable,
+                    "load_pipeline_config": Mock(return_value=usgs_earthquake_pipeline_config),
+                    "shutil": shutil,
+                    "subprocess": subprocess,
+                },
+            ),
+            patch("shutil.which", return_value="dbt"),
+            patch("subprocess.run", run),
+        ):
+            with pytest.raises(AirflowException, match="3600-second timeout"):
+                transform_with_dbt({"database": "elt_staging", "table": "usgs_events"})
 
     def test_partition_columns(self, usgs_earthquake_pipeline_config):
         """Test that partition columns are correctly defined."""
