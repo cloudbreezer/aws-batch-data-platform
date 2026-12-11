@@ -29,5 +29,7 @@ module "data_lake" {
   bucket_name           = var.bucket_name
   glue_database_name    = var.glue_database_name
   athena_workgroup_name = var.athena_workgroup_name
-  tags                  = var.tags
+  # dbt CTAS models specify their own external_location under the dbt/ S3 prefix.
+  enforce_workgroup_configuration = false
+  tags                            = var.tags
 }
