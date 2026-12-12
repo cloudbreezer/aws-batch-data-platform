@@ -3,6 +3,9 @@
 
 .PHONY: help up down logs restart test-unit test-integration lint format clean init-connections init-variables init-airflow-config
 
+# Prefer the Compose plugin, with a fallback for installations exposing docker-compose.
+DOCKER_COMPOSE ?= $(shell if docker compose version >/dev/null 2>&1; then printf 'docker compose'; else printf 'docker-compose'; fi)
+
 # Default target
 help:
 	@echo "AWS ELT Portfolio Project - Available commands:"
@@ -24,22 +27,23 @@ help:
 
 # Start all services
 up:
-	docker compose up -d --build
+	$(DOCKER_COMPOSE) build airflow-webserver
+	$(DOCKER_COMPOSE) up -d --no-build
 	@echo ""
 	@echo "Services starting... Airflow UI will be available at http://localhost:18080"
 	@echo "Configure local credentials in .env (see .env.example)"
 
 # Stop all services
 down:
-	docker compose down
+	$(DOCKER_COMPOSE) down
 
 # Follow logs
 logs:
-	docker compose logs -f
+	$(DOCKER_COMPOSE) logs -f
 
 # Restart services
 restart:
-	docker compose restart
+	$(DOCKER_COMPOSE) restart
 
 # Run unit tests
 test-unit:
@@ -64,7 +68,7 @@ format:
 
 # Clean everything
 clean:
-	docker compose down -v
+	$(DOCKER_COMPOSE) down -v
 	rm -rf .venv
 	rm -rf __pycache__
 	rm -rf .pytest_cache
@@ -75,24 +79,24 @@ clean:
 # Run Airflow CLI command
 # Usage: make airflow-cli CMD="dags list"
 airflow-cli:
-	docker compose exec airflow-webserver airflow $(CMD)
+	$(DOCKER_COMPOSE) exec airflow-webserver airflow $(CMD)
 
 # Initialize Airflow connections from config/connections.yaml
 init-connections:
-	docker compose exec airflow-webserver python /opt/airflow/scripts/init_connections.py
+	$(DOCKER_COMPOSE) exec airflow-webserver python /opt/airflow/scripts/init_connections.py
 
 init-variables:
-	docker compose exec airflow-webserver python /opt/airflow/scripts/init_variables.py
+	$(DOCKER_COMPOSE) exec airflow-webserver python /opt/airflow/scripts/init_variables.py
 
 init-airflow-config: init-connections init-variables
 
 # Build custom Airflow image
 build:
-	docker compose build
+	$(DOCKER_COMPOSE) build airflow-webserver
 
 # Show status of services
 status:
-	docker compose ps
+	$(DOCKER_COMPOSE) ps
 
 # Open Airflow UI in browser (macOS)
 open-ui:
