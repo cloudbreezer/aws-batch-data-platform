@@ -29,7 +29,9 @@ def create_or_update_connection(session: DBSession, conn_config: dict) -> Connec
     conn_id = conn_config["conn_id"]
 
     # Check if connection already exists
-    existing = session.query(Connection).filter(Connection.conn_id == conn_id).first()
+    existing: Connection | None = (
+        session.query(Connection).filter(Connection.conn_id == conn_id).first()
+    )
 
     if existing:
         print(f"Updating existing connection: {conn_id}")
