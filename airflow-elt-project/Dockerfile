@@ -7,8 +7,8 @@ USER root
 
 # Install system dependencies for psycopg2 and other compiled packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    libpq-dev \
+    gcc=4:12.2.0-3 \
+    libpq-dev=19.0-2.pgdg12+1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
