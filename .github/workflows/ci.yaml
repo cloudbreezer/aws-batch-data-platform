@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: airflow-elt-project
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lint tools
+        run: pip install ruff==0.5.0 mypy==1.10.0 types-PyYAML==6.0.12 types-requests==2.31.0
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Mypy
+        run: mypy .
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: airflow-elt-project/Dockerfile
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: airflow-elt-project
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Airflow test image
+        run: docker build --tag airflow-elt-project:test .
+
+      - name: Run unit tests with coverage
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE/airflow-elt-project:/workspace" \
+            --workdir /workspace \
+            --entrypoint bash \
+            airflow-elt-project:test \
+            -ec "python -m pip install --user pytest==8.2.0 pytest-cov==5.0.0 pytest-mock==3.14.0 moto==4.2.0 &&
+                 python -m pytest tests/unit --cov=airflow_elt_project --cov-report=term-missing"
