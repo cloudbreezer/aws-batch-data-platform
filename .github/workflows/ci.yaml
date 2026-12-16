@@ -61,4 +61,4 @@ jobs:
             --entrypoint bash \
             airflow-elt-project:test \
             -ec "python -m pip install pytest==8.2.0 pytest-cov==5.0.0 pytest-mock==3.14.0 moto==4.2.0 &&
-                 python -m pytest tests/unit --cov=airflow_elt_project --cov-report=term-missing"
+                 COVERAGE_FILE=/tmp/.coverage python -m pytest tests/unit --cov=airflow_elt_project --cov-report=term-missing"
