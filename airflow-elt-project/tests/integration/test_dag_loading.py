@@ -49,42 +49,43 @@ class TestDAGLoading:
 class TestDAGStructure:
     """Tests for DAG task structure."""
 
-    def test_dag_has_extract_task(self, dag_bag):
-        """Test that DAG has an extract task."""
-        # Will be implemented when DAG is created
-        # assert "extract_data" in task_ids
+    @pytest.mark.parametrize(
+        "task_id",
+        [
+            "extract_data",
+            "write_curated_data",
+            "register_glue_table",
+            "transform_with_dbt",
+            "data_quality_checks",
+        ],
+    )
+    def test_dag_has_expected_pipeline_task(self, dag_bag, task_id):
+        """Test that the pipeline DAG contains each expected task."""
+        dag = dag_bag.get_dag("usgs_earthquake_pipeline")
 
-    def test_dag_has_load_task(self, dag_bag):
-        """Test that DAG has a load task."""
-        # assert "load_to_s3" in task_ids
-
-    def test_dag_has_transform_task(self, dag_bag):
-        """Test that DAG has a transform task."""
-        # assert "transform_with_dbt" in task_ids
-
-    def test_dag_has_data_quality_task(self, dag_bag):
-        """Test that DAG has a data quality task."""
-        # assert "data_quality_checks" in task_ids
+        assert task_id in dag.task_ids
 
 
 class TestTaskDependencies:
-    """Tests for task dependencies (will be implemented when DAG exists)."""
+    """Tests for the pipeline task dependency chain."""
 
-    def test_extract_before_load(self, dag_bag):
-        """Test that extract runs before load."""
-        # dag = dag_bag.get_dag("usgs_earthquake_pipeline")
-        # extract = dag.get_task("extract_data")
-        # load = dag.get_task("load_to_s3")
-        # assert load in extract.downstream_list
-        pass
+    @pytest.mark.parametrize(
+        ("upstream_task_id", "downstream_task_id"),
+        [
+            ("extract_data", "write_curated_data"),
+            ("write_curated_data", "register_glue_table"),
+            ("register_glue_table", "transform_with_dbt"),
+            ("transform_with_dbt", "data_quality_checks"),
+        ],
+    )
+    def test_pipeline_tasks_run_in_dependency_order(
+        self, dag_bag, upstream_task_id, downstream_task_id
+    ):
+        """Test that each pipeline task depends on the preceding task."""
+        dag = dag_bag.get_dag("usgs_earthquake_pipeline")
+        upstream_task = dag.get_task(upstream_task_id)
 
-    def test_load_before_transform(self, dag_bag):
-        """Test that load runs before transform."""
-        pass
-
-    def test_transform_before_data_quality(self, dag_bag):
-        """Test that transform runs before data quality."""
-        pass
+        assert downstream_task_id in upstream_task.downstream_task_ids
 
 
 if __name__ == "__main__":
