@@ -91,3 +91,31 @@ jobs:
             airflow-elt-project:test \
             -ec "python -m pip install pytest==8.2.0 &&
                  python -m pytest tests/integration"
+
+  terraform-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive deployment
+
+      - name: Validate Terraform configurations
+        run: |
+          for directory in \
+            deployment/bootstrap \
+            deployment/environments/staging \
+            deployment/environments/production
+          do
+            terraform -chdir="$directory" init \
+              -backend=false \
+              -input=false \
+              -lockfile=readonly
+            terraform -chdir="$directory" validate
+          done
