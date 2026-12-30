@@ -29,4 +29,4 @@ Terraform describes the AWS resources, while automated tests and GitHub Actions 
 
 ### Current progress
 
-The pipeline, dbt model, and unit tests are implemented. The CI workflow currently runs linting and unit tests. The project is still in progress: the end-to-end transformation needs validation in staging, data-quality checks need further validation, and CI still needs DAG integration and Terraform checks. The production deployment and portfolio presentation are also future work.
+The pipeline, dbt model, unit tests, and DAG structure checks are implemented. GitHub Actions runs linting, unit and integration tests, and static Terraform checks. A staging dbt build passed all five dbt data tests. A full staging Airflow run extracted and curated 1,546 records, built the current-events model, and passed the data-quality task with 9,310 model rows and 0% nulls in required coordinates. Production deployment and the portfolio presentation are future work.
