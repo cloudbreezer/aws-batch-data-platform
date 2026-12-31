@@ -92,7 +92,7 @@ services:
       - ./dbt:/opt/airflow/dbt:ro
       - airflow-logs-volume:/opt/airflow/logs
       - type: bind
-        source: ${USERPROFILE:-${HOME}}/.aws
+        source: ${AWS_CONFIG_DIR:-${USERPROFILE:-${HOME}}/.aws}
         target: /home/airflow/.aws
         read_only: true
     depends_on:
@@ -121,7 +121,7 @@ services:
       - ./config/variables.yaml:/opt/airflow/config/variables.yaml
       - ./config/pipelines:/opt/airflow/config/pipelines:ro
       - type: bind
-        source: ${USERPROFILE:-${HOME}}/.aws
+        source: ${AWS_CONFIG_DIR:-${USERPROFILE:-${HOME}}/.aws}
         target: /home/airflow/.aws
         read_only: true
     depends_on:
